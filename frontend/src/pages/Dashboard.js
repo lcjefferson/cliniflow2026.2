@@ -16,6 +16,28 @@ function toYMD(d) {
 const formatCurrency = (value) =>
   (value || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 
+const PERIODS = [
+  { key: "7d", label: "7 dias", days: 7 },
+  { key: "15d", label: "15 dias", days: 15 },
+  { key: "30d", label: "1 mês", days: 30 },
+  { key: "all", label: "Todo o período" },
+  { key: "custom", label: "Personalizado" },
+];
+
+function periodRange(key, customFrom, customTo) {
+  const p = PERIODS.find((x) => x.key === key);
+  if (p?.days) {
+    const end = new Date();
+    const start = new Date();
+    start.setDate(end.getDate() - (p.days - 1));
+    return { date_from: toYMD(start), date_to: toYMD(end) };
+  }
+  if (key === "custom") {
+    return { date_from: customFrom || undefined, date_to: customTo || undefined };
+  }
+  return {};
+}
+
 const QUICK_LINKS = [
   { to: "/omnichannel", icon: MessageSquare, label: "Omnichannel", text: "Conversas e atendimentos", roles: ["admin", "consultor", "superuser"] },
   { to: "/followup", icon: ClipboardList, label: "Follow-up", text: "Retornos e lembretes pendentes", roles: ["admin", "consultor", "superuser"] },
@@ -46,14 +68,23 @@ export default function Dashboard() {
   const userType = user?.user_type || "consultor";
   const canSeeRevenue = isAdmin || userType === 'profissional_admin';
 
+  const [period, setPeriod] = useState("all");
+  const [customFrom, setCustomFrom] = useState("");
+  const [customTo, setCustomTo] = useState("");
+
   useEffect(() => {
-    loadStats();
     loadAgenda();
   }, []);
 
+  useEffect(() => {
+    if (period === "custom" && !customFrom && !customTo) return;
+    loadStats();
+  }, [period, customFrom, customTo]);
+
   const loadStats = async () => {
     try {
-      const { data } = await api.get("/dashboard/stats");
+      const params = canSeeRevenue ? periodRange(period, customFrom, customTo) : {};
+      const { data } = await api.get("/dashboard/stats", { params });
       setStats({
         appointmentsToday: data.appointmentsToday ?? 0,
         appointmentsTotal: data.appointmentsTotal ?? 0,
@@ -108,6 +139,10 @@ export default function Dashboard() {
   const firstName = (user?.name || "").trim().split(/\s+/)[0];
   const todayLabel = now.toLocaleDateString("pt-BR", { weekday: "long", day: "numeric", month: "long" });
 
+  const periodLabel = period === "custom"
+    ? [customFrom && `de ${customFrom.split("-").reverse().join("/")}`, customTo && `até ${customTo.split("-").reverse().join("/")}`].filter(Boolean).join(" ")
+    : PERIODS.find((p) => p.key === period)?.label;
+
   const cards = [
     {
       testId: "appointments-today-card",
@@ -140,7 +175,7 @@ export default function Dashboard() {
       testId: "revenue-card",
       label: "Receita recebida",
       value: formatCurrency(stats.revenuePaid),
-      hint: `Pendente: ${formatCurrency(stats.revenuePending)}`,
+      hint: `Pendente: ${formatCurrency(stats.revenuePending)} · ${periodLabel}`,
       icon: DollarSign,
       tone: "from-orange-500 to-orange-600",
       to: "/revenue",
@@ -149,7 +184,7 @@ export default function Dashboard() {
       testId: "net-revenue-card",
       label: "Lucro líquido",
       value: formatCurrency(stats.netRevenue),
-      hint: "Receita − despesas",
+      hint: `Receita − despesas · ${periodLabel}`,
       icon: Activity,
       tone: "from-teal-500 to-teal-600",
       to: "/revenue",
@@ -179,6 +214,33 @@ export default function Dashboard() {
             Abrir calendário
           </Link>
         </div>
+
+        {canSeeRevenue && (
+          <div className="mb-4 flex flex-wrap items-center gap-2" data-testid="period-filter">
+            <span className="text-sm text-slate-500 mr-1">Período (receita):</span>
+            {PERIODS.map((p) => (
+              <button
+                key={p.key}
+                type="button"
+                onClick={() => setPeriod(p.key)}
+                className={`rounded-full border px-3 py-1.5 text-sm transition-colors ${
+                  period === p.key
+                    ? "border-blue-600 bg-blue-600 text-white"
+                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+            {period === "custom" && (
+              <span className="flex flex-wrap items-center gap-2">
+                <input type="date" value={customFrom} max={customTo || undefined} onChange={(e) => setCustomFrom(e.target.value)} className="rounded-lg border border-slate-200 px-2 py-1.5 text-sm" aria-label="Data inicial" />
+                <span className="text-sm text-slate-400">até</span>
+                <input type="date" value={customTo} min={customFrom || undefined} onChange={(e) => setCustomTo(e.target.value)} className="rounded-lg border border-slate-200 px-2 py-1.5 text-sm" aria-label="Data final" />
+              </span>
+            )}
+          </div>
+        )}
 
         <div className={`grid grid-cols-2 ${gridCols} gap-3 md:gap-4`}>
           {cards.map((card, index) => (

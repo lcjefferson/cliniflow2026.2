@@ -46,7 +46,7 @@ const REPORTS = {
       { header: "Serviços", key: "services" },
       { header: "Status", key: "statusLabel", width: 26, tone: (r) => APPOINTMENT_STATUS_TONE[r.status] },
       { header: "Pago", key: "paidLabel", width: 16, align: "center", tone: (r) => PAID_TONE[paidState(r)] },
-      { header: "Valor", key: "amountLabel", width: 28, align: "right" },
+      { header: "Valor", key: "amountLabel", width: 34, align: "right" },
     ],
     decorate: (r) => ({
       ...r,
@@ -80,10 +80,10 @@ const REPORTS = {
     sheet: "Pacientes",
     columns: [
       { header: "Nome", key: "name" },
-      { header: "E-mail", key: "email" },
-      { header: "Telefone", key: "phone", width: 30 },
+      { header: "E-mail", key: "email", width: 52 },
+      { header: "Telefone", key: "phone", width: 28 },
       { header: "Nascimento", key: "birthLabel", width: 22 },
-      { header: "Cidade", key: "city", width: 28 },
+      { header: "Cidade", key: "city", width: 26 },
       { header: "Cadastro", key: "createdLabel", width: 20 },
     ],
     decorate: (r) => ({ ...r, birthLabel: formatDay(r.birthdate), createdLabel: formatDay(r.created_at) }),
@@ -107,7 +107,7 @@ const REPORTS = {
       { header: "Descrição", key: "description" },
       { header: "Forma", key: "methodLabel", width: 24 },
       { header: "Status", key: "statusLabel", width: 20, tone: (r) => (r.status === "paid" ? "green" : "amber") },
-      { header: "Valor", key: "amountLabel", width: 26, align: "right" },
+      { header: "Valor", key: "amountLabel", width: 34, align: "right" },
     ],
     decorate: (r) => ({
       ...r,
@@ -224,11 +224,16 @@ export default function ReportsPage() {
 
   const fileName = (base, ext) => `${base}_${dateStart || "inicio"}_a_${dateEnd || toYMD(new Date())}.${ext}`;
 
-  const triggerDownload = (href, name) => {
+  // Blob em vez de data URI: data URIs grandes (relatórios com milhares de linhas) são bloqueadas pelo navegador.
+  const triggerDownload = (blob, name) => {
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    link.href = href;
+    link.href = url;
     link.download = name;
+    document.body.appendChild(link);
     link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
   };
 
   const generateReport = (format) => {
@@ -249,15 +254,18 @@ export default function ReportsPage() {
           truncatedNote,
           footnote: def.footnote,
         });
-        triggerDownload(doc.output("datauristring"), fileName(def.file, "pdf"));
+        triggerDownload(doc.output("blob"), fileName(def.file, "pdf"));
       } else {
         const ws = XLSX.utils.json_to_sheet(report.rows.map(def.excelRow));
         const headers = Object.keys(def.excelRow(report.rows[0] || {}));
         ws["!cols"] = headers.map((h) => ({ wch: Math.max(12, h.length + 2) }));
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, def.sheet);
-        const base64 = XLSX.write(wb, { bookType: "xlsx", type: "base64" });
-        triggerDownload(`data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,${base64}`, fileName(def.file, "xlsx"));
+        const buffer = XLSX.write(wb, { bookType: "xlsx", type: "array" });
+        triggerDownload(
+          new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }),
+          fileName(def.file, "xlsx")
+        );
       }
       toast.success(format === "pdf" ? "Relatório PDF gerado!" : "Relatório Excel gerado!");
     } catch (error) {

@@ -1272,6 +1272,7 @@ class Appointment(BaseModel):
     paid: bool = False  # Se foi pago
     notes: Optional[str] = None
     image_voice_consent: Optional[bool] = None  # Autorização uso de imagem e voz (institucional)
+    attendance: Optional[str] = None  # attended (compareceu), no_show (faltou) ou None (não informado)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class AppointmentCreate(BaseModel):
@@ -1303,6 +1304,7 @@ class AppointmentUpdate(BaseModel):
     paid: Optional[bool] = None
     notes: Optional[str] = None
     image_voice_consent: Optional[bool] = None
+    attendance: Optional[str] = None
 
 class Transaction(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -1538,12 +1540,19 @@ async def delete_transaction(transaction_id: str, current_user: dict = Depends(g
     if delete_result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Transaction not found")
 
-async def _revenue_totals():
-    """Única fonte de verdade para totais de receita (paid e pending). Usado pelo Dashboard e pela página de Faturamento."""
+async def _revenue_totals(date_from: Optional[str] = None, date_to: Optional[str] = None):
+    """Única fonte de verdade para totais de receita (paid e pending). Usado pelo Dashboard e pela página de Faturamento.
+    date_from/date_to (YYYY-MM-DD, inclusivos) filtram por transaction_date."""
     if db is None:
         return 0, 0
-    pipeline_paid = [{"$match": {"status": "paid"}}, {"$group": {"_id": None, "total": {"$sum": "$amount"}}}]
-    pipeline_pending = [{"$match": {"status": "pending"}}, {"$group": {"_id": None, "total": {"$sum": "$amount"}}}]
+    date_q = {}
+    if date_from:
+        date_q["$gte"] = date_from
+    if date_to:
+        date_q["$lte"] = date_to + "\uffff"  # inclui valores com hora após a data
+    extra = {"transaction_date": date_q} if date_q else {}
+    pipeline_paid = [{"$match": {"status": "paid", **extra}}, {"$group": {"_id": None, "total": {"$sum": "$amount"}}}]
+    pipeline_pending = [{"$match": {"status": "pending", **extra}}, {"$group": {"_id": None, "total": {"$sum": "$amount"}}}]
     paid_res = await db.transactions.aggregate(pipeline_paid).to_list(1)
     pending_res = await db.transactions.aggregate(pipeline_pending).to_list(1)
     paid = paid_res[0]["total"] if paid_res else 0
@@ -1564,7 +1573,7 @@ async def get_total_revenue(current_user: dict = Depends(get_current_user)):
 
 
 @api_router.get("/dashboard/stats")
-async def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
+async def get_dashboard_stats(date_from: Optional[str] = None, date_to: Optional[str] = None, current_user: dict = Depends(get_current_user)):
     """Estatísticas leves para o dashboard. Todas as consultas em paralelo."""
     if db is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
@@ -1576,7 +1585,14 @@ async def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
     async def _expenses_total():
         if current_user.get("user_type") != "superuser":
             return 0
-        r = await db.expenses.aggregate([{"$group": {"_id": None, "total": {"$sum": "$amount"}}}]).to_list(1)
+        exp_q = {}
+        if date_from or date_to:
+            exp_q["date"] = {}
+            if date_from:
+                exp_q["date"]["$gte"] = date_from
+            if date_to:
+                exp_q["date"]["$lte"] = date_to + "\uffff"
+        r = await db.expenses.aggregate([{"$match": exp_q}, {"$group": {"_id": None, "total": {"$sum": "$amount"}}}]).to_list(1)
         return r[0]["total"] if r else 0
 
     results = await asyncio.gather(
@@ -1585,7 +1601,7 @@ async def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
         db.appointments.count_documents(query_prof),
         db.appointments.count_documents({**query_prof, "appointment_date": today}),
         db.leads.count_documents({"status": "quente"}),
-        _revenue_totals(),
+        _revenue_totals(date_from, date_to),
         _expenses_total(),
     )
     patients_count, leads_count, appointments_total, appointments_today, leads_hot, (revenue_paid, revenue_pending), expenses_total = results
@@ -3229,13 +3245,22 @@ async def update_appointment(
     update_data = data.model_dump(exclude_unset=True)
     if not update_data:
         raise HTTPException(status_code=400, detail="No fields to update")
+    if "attendance" in update_data and update_data["attendance"] not in (None, "attended", "no_show"):
+        raise HTTPException(status_code=400, detail="Comparecimento inválido (use attended, no_show ou vazio)")
     if db is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
     status_trigger = None
+    attendance_only = set(update_data) <= {"attendance"}
     try:
         current = await db.appointments.find_one({"id": appointment_id}, {"_id": 0})
         if not current:
             raise HTTPException(status_code=404, detail="Appointment not found")
+        if attendance_only:
+            # Marcar comparecimento não muda data/sala/profissional: não precisa (nem deve) revalidar conflitos de horário.
+            result = await db.appointments.update_one({"id": appointment_id}, {"$set": update_data})
+            if result.matched_count == 0:
+                raise HTTPException(status_code=404, detail="Appointment not found")
+            return {"message": "Appointment updated successfully"}
         new_status = update_data.get("status")
         old_status = current.get("status")
         if new_status and new_status != old_status:
@@ -3522,6 +3547,21 @@ def _created_at_filter(start, end_exclusive) -> Optional[dict]:
     return {"$or": [{"created_at": dt_range}, {"created_at": str_range}]}
 
 
+def _num(value) -> float:
+    """Converte valores monetários para float sem derrubar o relatório com dados sujos (ex.: "1.234,56")."""
+    if value is None or isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).replace("R$", "").strip().replace(" ", "")
+    if "," in text:
+        text = text.replace(".", "").replace(",", ".")
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
 def _clinic_iso(value):
     """ISO timestamp in clinic local time, so its first 10 chars are the local calendar day."""
     if isinstance(value, str):
@@ -3608,7 +3648,7 @@ async def get_report(
                 owner_id = owner.get("id") if owner else None
             if owner_id is None:
                 continue
-            value = float(t.get("amount") or 0)
+            value = _num(t.get("amount"))
             tx_total[owner_id] += value
             if t.get("status", "paid") == "paid":
                 tx_paid[owner_id] += value
@@ -3622,8 +3662,8 @@ async def get_report(
             else:
                 amount = a.get("amount")
                 if amount is None:
-                    amount = sum(float(s.get("price") or 0) for s in appt_services)
-                amount = float(amount or 0)
+                    amount = sum(_num(s.get("price")) for s in appt_services)
+                amount = _num(amount)
                 paid_amount = amount if a.get("paid") else 0.0
             rows.append({
                 "id": a.get("id"),
@@ -3663,7 +3703,7 @@ async def get_report(
         "description": t.get("description") or "",
         "payment_method": t.get("payment_method") or "",
         "status": t.get("status") or "paid",
-        "amount": float(t.get("amount") or 0),
+        "amount": _num(t.get("amount")),
     } for t in transactions]
     paid_total = sum(r["amount"] for r in rows if r["status"] == "paid")
     pending_total = sum(r["amount"] for r in rows if r["status"] == "pending")

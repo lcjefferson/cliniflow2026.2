@@ -810,6 +810,20 @@ export default function PatientDetailDialog({ patient, isOpen, onClose, onUpdate
     }
   };
 
+  // Marca se o paciente compareceu ou faltou naquele agendamento (atualiza na hora e desfaz se o servidor falhar).
+  const handleAttendanceChange = async (apt, value) => {
+    const previous = apt.attendance || null;
+    const next = value || null;
+    setAppointmentsList((list) => list.map((a) => (a.id === apt.id ? { ...a, attendance: next } : a)));
+    try {
+      await api.put(`/appointments/${apt.id}`, { attendance: next });
+      toast.success(next === "attended" ? "Marcado como compareceu" : next === "no_show" ? "Marcado como faltou" : "Comparecimento limpo");
+    } catch (error) {
+      setAppointmentsList((list) => list.map((a) => (a.id === apt.id ? { ...a, attendance: previous } : a)));
+      toast.error("Não foi possível salvar o comparecimento");
+    }
+  };
+
   const handleDeleteTreatment = (treatmentId) => {
     setTreatmentToDelete(treatmentId);
     setShowDeleteTreatmentDialog(true);
@@ -1518,6 +1532,23 @@ export default function PatientDetailDialog({ patient, isOpen, onClose, onUpdate
                                 ? apt.service_names.join(", ")
                                 : (services.find((s) => s.id === apt.service_id)?.name || apt.service_id || "—")}
                             </span>
+                            <select
+                              value={apt.attendance || ""}
+                              onChange={(e) => handleAttendanceChange(apt, e.target.value)}
+                              aria-label="Comparecimento"
+                              data-testid={`attendance-select-${apt.id}`}
+                              className={`ml-auto h-7 rounded-md border px-2 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-blue-500/20 ${
+                                apt.attendance === "attended"
+                                  ? "border-green-300 bg-green-50 text-green-700"
+                                  : apt.attendance === "no_show"
+                                    ? "border-red-300 bg-red-50 text-red-700"
+                                    : "border-gray-300 bg-white text-gray-500"
+                              }`}
+                            >
+                              <option value="">Comparecimento: não informado</option>
+                              <option value="attended">Compareceu</option>
+                              <option value="no_show">Faltou</option>
+                            </select>
                           </li>
                         ))}
                       </ul>

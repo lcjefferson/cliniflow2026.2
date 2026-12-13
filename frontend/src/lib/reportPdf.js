@@ -144,7 +144,7 @@ export function buildReportPdf({ title, period, clinic, columns, rows, summary, 
 
   const columnStyles = {};
   columns.forEach((col, i) => {
-    columnStyles[i] = { halign: col.align || "left", ...(col.width ? { cellWidth: col.width } : {}) };
+    columnStyles[i] = { halign: col.align || "left", ...(col.width ? { cellWidth: col.width } : { minCellWidth: 24 }) };
   });
 
   autoTable(doc, {
