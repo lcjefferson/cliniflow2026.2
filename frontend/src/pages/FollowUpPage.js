@@ -75,6 +75,7 @@ function formatRuleDaysAfter(days) {
     [-2]: "2 dias antes",
     15: "15 dias",
     30: "1 mês",
+    45: "45 dias",
     60: "2 meses",
     90: "3 meses",
     120: "4 meses",
@@ -631,6 +632,10 @@ export default function FollowUpPage() {
 
   const handleRuleSubmit = async (e) => {
     e.preventDefault();
+    if (ruleFormData.trigger === "service_maintenance" && !ruleFormData.service_id) {
+      toast.error("Selecione o serviço");
+      return;
+    }
     try {
       if (editingRuleId) {
         await api.put(`/follow-up-rules/${editingRuleId}`, ruleFormData);
@@ -1586,17 +1591,12 @@ export default function FollowUpPage() {
               {ruleFormData.trigger === "service_maintenance" && (
                 <div>
                   <Label>Serviço (manutenção) *</Label>
-                  <select
-                    className="input-field"
+                  <SearchableSelect
+                    options={services}
                     value={ruleFormData.service_id}
-                    onChange={(e) => setRuleFormData({...ruleFormData, service_id: e.target.value})}
-                    required={ruleFormData.trigger === "service_maintenance"}
-                  >
-                    <option value="">Selecione o serviço</option>
-                    {services.map((s) => (
-                      <option key={s.id} value={s.id}>{s.name}</option>
-                    ))}
-                  </select>
+                    onChange={(service_id) => setRuleFormData({...ruleFormData, service_id})}
+                    placeholder="Selecione o serviço"
+                  />
                   <p className="text-xs text-gray-500 mt-1">
                     Mensagem será enviada aos pacientes que realizaram este serviço há o tempo escolhido em &quot;Aguardar&quot;.
                   </p>
@@ -1620,6 +1620,7 @@ export default function FollowUpPage() {
                   )}
                   <option value={15}>15 dias</option>
                   <option value={30}>1 mês</option>
+                  <option value={45}>45 dias</option>
                   <option value={60}>2 meses</option>
                   <option value={90}>3 meses</option>
                   <option value={120}>4 meses</option>

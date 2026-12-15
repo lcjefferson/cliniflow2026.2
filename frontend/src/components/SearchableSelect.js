@@ -2,6 +2,8 @@ import React, { useState, useRef, useEffect } from "react";
 import { Check, ChevronsUpDown, Search } from "lucide-react";
 import { Input } from "@/components/ui/input";
 
+const normalize = (text) => String(text).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+
 export default function SearchableSelect({ 
   options = [], 
   value, 
@@ -28,10 +30,10 @@ export default function SearchableSelect({
   }, []);
 
   const filteredOptions = options.filter(option => {
-    const search = searchTerm.toLowerCase();
+    const search = normalize(searchTerm);
     return searchKeys.some(key => {
         const val = option[key];
-        return val && String(val).toLowerCase().includes(search);
+        return val && normalize(val).includes(search);
     });
   });
 
