@@ -3,7 +3,8 @@ import Layout from "../components/Layout";
 import api, { API_BASE } from "../services/api";
 import io from "socket.io-client";
 import { useAuth } from "../contexts/AuthContext";
-import { 
+import {
+  Clock, 
   MessageSquare, Send, UserCheck, X, Check, 
   CheckCheck, Phone, Mail, AlertCircle, FileText, Download,
   Paperclip, Mic, StopCircle, Search, ArrowLeft, RotateCcw, Lock
@@ -59,12 +60,31 @@ const mediaSrc = (content, fallbackMime) => {
   return null;
 };
 
+// Mídia ainda não baixada: o download só acontece quando alguém clica.
+const MediaPlaceholder = ({ unavailable, errorMessage, canLoad, label, onLoad }) => {
+  if (unavailable) {
+    return <p className="text-xs text-slate-500 bg-slate-100 p-2 rounded">Não está mais disponível no WhatsApp</p>;
+  }
+  return (
+    <div className="flex flex-col items-start gap-1">
+      {errorMessage && (
+        <p className="text-xs text-red-600 bg-red-50 p-2 rounded border border-red-100">{errorMessage}</p>
+      )}
+      {canLoad && (
+        <Button variant="outline" size="sm" className="h-7 text-xs text-slate-700" onClick={onLoad}>
+          {errorMessage ? "Tentar novamente" : label}
+        </Button>
+      )}
+      {!canLoad && !errorMessage && <p className="text-xs text-slate-500">Mídia indisponível</p>}
+    </div>
+  );
+};
+
 const AudioMessage = ({ content, messageId }) => {
   const [error, setError] = useState(false);
   const [audioSrc, setAudioSrc] = useState(null);
   const [isEncrypted, setIsEncrypted] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [retryCount, setRetryCount] = useState(0);
 
   const [errorMessage, setErrorMessage] = useState("");
 
@@ -81,11 +101,6 @@ const AudioMessage = ({ content, messageId }) => {
     setAudioSrc(src);
     const encrypted = src && (src.includes('.enc') || src.includes('mmg.whatsapp.net'));
     setIsEncrypted(encrypted);
-    
-    // Auto-fetch if encrypted
-    if (encrypted && messageId && retryCount < 1) {
-        fetchPlayableAudio();
-    }
   }, [content, messageId]);
 
   const fetchPlayableAudio = async () => {
@@ -98,14 +113,12 @@ const AudioMessage = ({ content, messageId }) => {
           if (response.data && response.data.src) {
               setAudioSrc(response.data.src);
               setIsEncrypted(false);
-              setRetryCount(prev => prev + 1);
           } else {
               setError(true);
           }
       } catch (err) {
           console.error("Failed to fetch playable audio", err);
           setError(true);
-          setRetryCount(prev => prev + 1);
 
           if (err.response) {
               if (err.response.status === 400) {
@@ -142,33 +155,17 @@ const AudioMessage = ({ content, messageId }) => {
                     onError={(e) => {
                         console.error("Audio playback error", e);
                         setError(true);
-                        // Try to fetch one last time if error occurs on "valid" src
-                        if (retryCount < 2) fetchPlayableAudio();
                     }} 
                 />
              </div>
          ) : (
-             <div className="text-xs text-red-500 bg-red-50 p-2 rounded border border-red-100">
-                <p className="font-semibold mb-1">
-                    {errorMessage || (error ? "Erro na reprodução" : "Áudio indisponível")}
-                </p>
-                {!errorMessage && (isEncrypted || error) && (
-                    <div className="mb-2">
-                        <p className="text-orange-700 leading-tight mb-2">
-                           Áudio original criptografado.
-                        </p>
-                        <Button 
-                            variant="outline" 
-                            size="sm" 
-                            className="h-6 text-[10px]"
-                            onClick={fetchPlayableAudio}
-                            disabled={loading}
-                        >
-                            {loading ? "Baixando..." : "Tentar Baixar Novamente"}
-                        </Button>
-                    </div>
-                )}
-             </div>
+             <MediaPlaceholder
+                unavailable={content.media_unavailable}
+                errorMessage={errorMessage || (error ? "Erro na reprodução" : "")}
+                canLoad={isEncrypted || error}
+                label="Carregar áudio"
+                onLoad={fetchPlayableAudio}
+             />
          )}
     </div>
   );
@@ -179,7 +176,6 @@ const ImageMessage = ({ content, messageId }) => {
   const [isEncrypted, setIsEncrypted] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
-  const [retryCount, setRetryCount] = useState(0);
   const [errorMessage, setErrorMessage] = useState("");
 
   useEffect(() => {
@@ -195,10 +191,6 @@ const ImageMessage = ({ content, messageId }) => {
     setImageSrc(src);
     const encrypted = src && (src.includes('.enc') || src.includes('mmg.whatsapp.net'));
     setIsEncrypted(encrypted);
-
-    if (encrypted && messageId && retryCount < 1) {
-        fetchViewableImage();
-    }
   }, [content, messageId]);
 
   const fetchViewableImage = async () => {
@@ -211,14 +203,12 @@ const ImageMessage = ({ content, messageId }) => {
           if (response.data && response.data.src) {
               setImageSrc(response.data.src);
               setIsEncrypted(false);
-              setRetryCount(prev => prev + 1);
           } else {
               setError(true);
           }
       } catch (err) {
           console.error("Failed to fetch viewable image", err);
           setError(true);
-          setRetryCount(prev => prev + 1);
           
           if (err.response) {
              if (err.response.status === 410) {
@@ -253,26 +243,16 @@ const ImageMessage = ({ content, messageId }) => {
                 onError={(e) => {
                     console.error("Image load error", e);
                     setError(true);
-                    if (retryCount < 2) fetchViewableImage();
                 }}
              />
          ) : (
-            <div className="text-xs text-red-500 bg-red-50 p-2 rounded border border-red-100">
-                <p className="font-semibold mb-1">
-                    {errorMessage || (error ? "Erro ao carregar imagem" : "Imagem indisponível")}
-                </p>
-                {!errorMessage && (isEncrypted || error) && (
-                    <Button 
-                        variant="outline" 
-                        size="sm" 
-                        className="h-6 text-[10px] mt-1"
-                        onClick={fetchViewableImage}
-                        disabled={loading}
-                    >
-                        {loading ? "Baixando..." : "Tentar Baixar Novamente"}
-                    </Button>
-                )}
-            </div>
+            <MediaPlaceholder
+                unavailable={content.media_unavailable}
+                errorMessage={errorMessage || (error ? "Erro ao carregar imagem" : "")}
+                canLoad={isEncrypted || error}
+                label="Carregar imagem"
+                onLoad={fetchViewableImage}
+            />
          )}
      </div>
   );
@@ -283,7 +263,6 @@ const DocumentMessage = ({ content, messageId }) => {
   const [isEncrypted, setIsEncrypted] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
-  const [retryCount, setRetryCount] = useState(0);
   const [errorMessage, setErrorMessage] = useState("");
 
   useEffect(() => {
@@ -299,12 +278,6 @@ const DocumentMessage = ({ content, messageId }) => {
     setDocSrc(src);
     const encrypted = src && (src.includes('.enc') || src.includes('mmg.whatsapp.net'));
     setIsEncrypted(encrypted);
-
-    // Only auto-download if we really think we can
-    if (encrypted && messageId && retryCount < 1) {
-       // fetchDownloadableDocument(); // Optional: maybe don't auto-download docs to save bandwidth?
-       // Let's keep it manual for docs unless user clicks
-    }
   }, [content, messageId]);
 
   const fetchDownloadableDocument = async () => {
@@ -317,7 +290,6 @@ const DocumentMessage = ({ content, messageId }) => {
           if (response.data && response.data.src) {
               setDocSrc(response.data.src);
               setIsEncrypted(false);
-              setRetryCount(prev => prev + 1);
               
               // Auto download
               const link = document.createElement('a');
@@ -333,7 +305,6 @@ const DocumentMessage = ({ content, messageId }) => {
       } catch (err) {
           console.error("Failed to fetch document", err);
           setError(true);
-          setRetryCount(prev => prev + 1);
           
           if (err.response) {
               if (err.response.status === 410) {
@@ -381,13 +352,15 @@ const DocumentMessage = ({ content, messageId }) => {
                 size="sm"
                 className="text-gray-600 hover:text-blue-600"
                 onClick={handleDownload}
-                disabled={loading}
+                disabled={loading || content.media_unavailable}
             >
                 {loading ? <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-gray-600"></div> : <Download className="w-5 h-5" />}
             </Button>
          </div>
          
-         {(isEncrypted || error) && (
+         {content.media_unavailable ? (
+            <p className="text-xs text-slate-500">Arquivo não está mais disponível no WhatsApp</p>
+         ) : (isEncrypted || error) && (
             <div className="text-xs text-orange-700 bg-orange-50 p-2 rounded border border-orange-100 flex flex-col gap-1">
                 <span>{errorMessage || (error ? "Erro no download" : "Arquivo criptografado")}</span>
                 {!errorMessage && (
@@ -1055,8 +1028,15 @@ export default function OmnichannelPageV2() {
                             </div>
                             <p className={`mt-1 flex items-center justify-end gap-1 text-[10px] tabular-nums ${isFromConsultant ? "text-white/70" : "text-slate-400"}`}>
                               {toDate(msg.created_at)?.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}
-                              {isFromMe && (msg.read ? <CheckCheck className="h-3 w-3" /> : <Check className="h-3 w-3" />)}
+                              {msg.delivery_status === "pending" && <Clock className="h-3 w-3" aria-label="Enviando" />}
+                              {isFromMe && !["pending", "failed"].includes(msg.delivery_status) && (msg.read ? <CheckCheck className="h-3 w-3" /> : <Check className="h-3 w-3" />)}
                             </p>
+                            {msg.delivery_status === "failed" && (
+                              <p className="mt-1 flex items-center gap-1 rounded bg-red-50 px-2 py-1 text-[11px] font-medium text-red-700">
+                                <AlertCircle className="h-3 w-3 flex-shrink-0" />
+                                Não foi enviada pelo WhatsApp
+                              </p>
+                            )}
                           </div>
                         </div>
                       </React.Fragment>

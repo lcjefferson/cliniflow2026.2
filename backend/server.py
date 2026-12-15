@@ -855,7 +855,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 # CORS para /socket.io já é tratado pelo CORSMiddleware; evitar valor duplicado.
-sio = SocketManager(app=app, mount_location='/socket.io', cors_allowed_origins=False)
+sio = SocketManager(app=app, mount_location='/socket.io', cors_allowed_origins=[])
 api_router = APIRouter(prefix="/api")
 
 @api_router.get("/health")
@@ -1424,6 +1424,7 @@ class Message(BaseModel):
     sender_name: Optional[str] = None
     content: Union[str, Dict[str, Any], Any]
     read: bool = False
+    delivery_status: Optional[str] = None  # pending, sent, failed (só envios pelo chat)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class MessageCreate(BaseModel):
@@ -4324,6 +4325,38 @@ def _is_fortalabs_uazapi(url: Optional[str]) -> bool:
     u = url.lower()
     return "fortalabs" in u or "fortallabs" in u or "uazapi.com" in u
 
+RATE_LIMIT_ATTEMPTS = 4
+RATE_LIMIT_MAX_WAIT_SECONDS = 30
+
+async def _post_with_rate_limit_retry(client, url: str, **kwargs):
+    """
+    POST que espera e tenta de novo quando o provedor responde 429.
+    Só o 429 é repetido: nele a mensagem não saiu, então não há risco de duplicar.
+    """
+    for attempt in range(1, RATE_LIMIT_ATTEMPTS + 1):
+        response = await client.post(url, **kwargs)
+        if response.status_code != 429 or attempt == RATE_LIMIT_ATTEMPTS:
+            return response
+        try:
+            wait = float(response.headers.get("Retry-After"))
+        except (TypeError, ValueError):
+            wait = 2.0 ** attempt
+        wait = min(max(wait, 1.0), RATE_LIMIT_MAX_WAIT_SECONDS)
+        logging.warning(f"WhatsApp rate limit: retrying in {wait:.0f}s (attempt {attempt})")
+        await asyncio.sleep(wait)
+
+async def _deliver_and_record(message_id: str, send_coro):
+    """Aguarda o envio e grava no chat se a mensagem saiu ou falhou."""
+    try:
+        sent = await send_coro
+    except Exception as e:
+        logging.error(f"Error delivering message {message_id}: {e}")
+        sent = False
+    await db.messages.update_one(
+        {"id": message_id},
+        {"$set": {"delivery_status": "sent" if sent else "failed"}},
+    )
+
 async def send_whatsapp_message(to_phone: str, message_body: str):
     """
     Sends a WhatsApp message using the configured provider (Official Meta or UazApi).
@@ -4393,7 +4426,7 @@ async def send_whatsapp_message(to_phone: str, message_body: str):
                         "text": message_body
                     }
                     
-                    response = await client.post(url_with_token, json=payload, headers=headers, timeout=10)
+                    response = await _post_with_rate_limit_retry(client, url_with_token, json=payload, headers=headers, timeout=10)
                 else:
                     # Standard Evolution API style: /message/sendText/{instance}
                     url = f"{base_url}/message/sendText/{instance}"
@@ -4412,7 +4445,7 @@ async def send_whatsapp_message(to_phone: str, message_body: str):
                             "text": message_body
                         }
                     }
-                    response = await client.post(url, json=payload, headers=headers, timeout=10)
+                    response = await _post_with_rate_limit_retry(client, url, json=payload, headers=headers, timeout=10)
                 
                 if response.status_code in [200, 201]:
                     return True
@@ -4470,7 +4503,7 @@ async def send_whatsapp_media(to_phone: str, media_type: str, media_data: str, c
                         payload["text"] = caption
                     
                     # Try sending
-                    response = await client.post(url, json=payload, headers=headers, timeout=60)
+                    response = await _post_with_rate_limit_retry(client, url, json=payload, headers=headers, timeout=60)
                     if response.status_code not in [200, 201]:
                         logging.error(f"FortaLabs Media Error: {response.text}")
                         return False
@@ -4489,7 +4522,7 @@ async def send_whatsapp_media(to_phone: str, media_type: str, media_data: str, c
                             "media": media_data
                         }
                     }
-                    response = await client.post(url, json=payload, headers=headers, timeout=30)
+                    response = await _post_with_rate_limit_retry(client, url, json=payload, headers=headers, timeout=30)
                     return response.status_code in [200, 201]
 
     except Exception as e:
@@ -4554,6 +4587,9 @@ async def create_media_message(
             "caption": caption
         }
     )
+    lead = await db.leads.find_one({"id": conversation["lead_id"]}, {"_id": 0})
+    if lead and lead.get("phone"):
+        message.delivery_status = "pending"
     doc = message.model_dump()
     doc['created_at'] = doc['created_at'].isoformat()
     await db.messages.insert_one(doc)
@@ -4565,15 +4601,14 @@ async def create_media_message(
     )
 
     # 5. Send to WhatsApp
-    lead = await db.leads.find_one({"id": conversation["lead_id"]}, {"_id": 0})
     if lead and lead.get("phone"):
-        asyncio.create_task(send_whatsapp_media(
+        asyncio.create_task(_deliver_and_record(message.id, send_whatsapp_media(
             lead["phone"], 
             media_type, 
             base64_full, 
             caption, 
             is_url=False
-        ))
+        )))
     
     return message
 
@@ -4591,6 +4626,9 @@ async def create_message(data: MessageCreate, current_user: dict = Depends(get_c
         sender_name=current_user.get("name"),
         content=data.content
     )
+    lead = await db.leads.find_one({"id": conversation["lead_id"]}, {"_id": 0})
+    if lead and lead.get("phone"):
+        message.delivery_status = "pending"
     doc = message.model_dump()
     doc['created_at'] = doc['created_at'].isoformat()
     await db.messages.insert_one(doc)
@@ -4602,9 +4640,10 @@ async def create_message(data: MessageCreate, current_user: dict = Depends(get_c
     )
 
     # Send via WhatsApp
-    lead = await db.leads.find_one({"id": conversation["lead_id"]}, {"_id": 0})
     if lead and lead.get("phone"):
-        asyncio.create_task(send_whatsapp_message(lead["phone"], data.content))
+        asyncio.create_task(_deliver_and_record(
+            message.id, send_whatsapp_message(lead["phone"], data.content)
+        ))
     
     return message
 
@@ -4660,6 +4699,9 @@ async def create_media_message(
             "caption": caption
         }
     )
+    lead = await db.leads.find_one({"id": conversation["lead_id"]}, {"_id": 0})
+    if lead and lead.get("phone"):
+        message.delivery_status = "pending"
     doc = message.model_dump()
     doc['created_at'] = doc['created_at'].isoformat()
     await db.messages.insert_one(doc)
@@ -4671,15 +4713,14 @@ async def create_media_message(
     )
 
     # 5. Send to WhatsApp
-    lead = await db.leads.find_one({"id": conversation["lead_id"]}, {"_id": 0})
     if lead and lead.get("phone"):
-        asyncio.create_task(send_whatsapp_media(
+        asyncio.create_task(_deliver_and_record(message.id, send_whatsapp_media(
             lead["phone"], 
             media_type, 
             base64_full, 
             caption, 
             is_url=False
-        ))
+        )))
     
     return message
 
@@ -5073,6 +5114,25 @@ async def debug_reset_phone(phone: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+MEDIA_UNAVAILABLE_DETAIL = "Mídia não está mais disponível no WhatsApp"
+
+def _ensure_media_available(message: dict):
+    """Evita pedir de novo ao provedor uma mídia que ele já disse não ter."""
+    content = message.get("content")
+    if isinstance(content, dict) and content.get("media_unavailable"):
+        raise HTTPException(status_code=410, detail=MEDIA_UNAVAILABLE_DETAIL)
+
+async def _raise_media_download_error(message_id: str, resp):
+    if resp.status_code == 404:
+        await db.messages.update_one(
+            {"id": message_id, "content": {"$type": "object"}},
+            {"$set": {"content.media_unavailable": True}},
+        )
+        raise HTTPException(status_code=410, detail=MEDIA_UNAVAILABLE_DETAIL)
+    if resp.status_code == 429:
+        raise HTTPException(status_code=429, detail="Limite do WhatsApp atingido. Tente de novo em instantes.")
+    raise HTTPException(status_code=502, detail=f"Provider failed to download media: {resp.text}")
+
 @api_router.get("/messages/{message_id}/play-audio")
 async def play_audio_proxy(message_id: str):
     """
@@ -5084,6 +5144,7 @@ async def play_audio_proxy(message_id: str):
         message = await db.messages.find_one({"id": message_id}, {"_id": 0})
         if not message:
             raise HTTPException(status_code=404, detail="Message not found")
+        _ensure_media_available(message)
             
         content = message.get("content")
         
@@ -5203,7 +5264,7 @@ async def play_audio_proxy(message_id: str):
                  
                  if resp.status_code != 200:
                       logging.error(f"UazApi Download Failed: {resp.status_code} - {resp.text}")
-                      raise HTTPException(status_code=502, detail=f"Provider failed to download media: {resp.text}")
+                      await _raise_media_download_error(message_id, resp)
                  
                  try:
                      data = resp.json()
@@ -5507,6 +5568,7 @@ async def view_image_proxy(message_id: str):
         message = await db.messages.find_one({"id": message_id}, {"_id": 0})
         if not message:
             raise HTTPException(status_code=404, detail="Message not found")
+        _ensure_media_available(message)
             
         content = message.get("content")
         
@@ -5609,7 +5671,7 @@ async def view_image_proxy(message_id: str):
                  
                  if resp.status_code != 200:
                       logging.error(f"UazApi Download Failed: {resp.status_code} - {resp.text}")
-                      raise HTTPException(status_code=502, detail=f"Provider failed to download media: {resp.text}")
+                      await _raise_media_download_error(message_id, resp)
                  
                  try:
                      data = resp.json()
@@ -5672,6 +5734,7 @@ async def download_document_proxy(message_id: str):
         message = await db.messages.find_one({"id": message_id}, {"_id": 0})
         if not message:
             raise HTTPException(status_code=404, detail="Message not found")
+        _ensure_media_available(message)
             
         content = message.get("content")
         
@@ -5776,7 +5839,7 @@ async def download_document_proxy(message_id: str):
                  
                  if resp.status_code != 200:
                       logging.error(f"UazApi Download Failed: {resp.status_code} - {resp.text}")
-                      raise HTTPException(status_code=502, detail=f"Provider failed to download media: {resp.text}")
+                      await _raise_media_download_error(message_id, resp)
                  
                  try:
                      data = resp.json()
