@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorGridFSBucket
 from bson import ObjectId
-from pymongo.errors import DuplicateKeyError, PyMongoError
+from pymongo.errors import DuplicateKeyError, OperationFailure, PyMongoError
 import os
 import re
 import logging
@@ -333,6 +333,41 @@ async def check_and_send_birthday_greetings() -> dict:
         logging.error(f"Error during birthday check: {e}")
     return {"created": created, "sent": sent}
 
+# Agendamento cancelado libera o horário: a unicidade vale só para os não cancelados.
+# O índice parcial não aceita $ne, mas "cancelled" é o menor status em ordem alfabética
+# (scheduled, waiting, confirmed e completed vêm depois), então $gt deixa só ele de fora.
+ACTIVE_SLOT_ONLY = {"status": {"$gt": "cancelled"}}
+INDEX_CONFLICT_CODES = (85, 86)  # IndexOptionsConflict, IndexKeySpecsConflict
+INDEX_NOT_FOUND_CODE = 27
+
+async def _ensure_active_slot_index(collection, new_name: str, old_name: str, slot_field: str):
+    """Cria o índice único que ignora cancelados e remove o antigo; em qualquer falha mantém o antigo."""
+    keys = [("appointment_date", 1), ("appointment_time", 1), (slot_field, 1)]
+    create_new = lambda: collection.create_index(
+        keys, unique=True, name=new_name, partialFilterExpression=ACTIVE_SLOT_ONLY
+    )
+    try:
+        try:
+            await create_new()
+        except OperationFailure as e:
+            if e.code not in INDEX_CONFLICT_CODES:
+                raise
+            # Mesmos campos com outras opções: troca o antigo pelo novo, e devolve o antigo se não der.
+            await collection.drop_index(old_name)
+            try:
+                await create_new()
+            except Exception:
+                await collection.create_index(keys, unique=True, name=old_name)
+                raise
+            return
+        try:
+            await collection.drop_index(old_name)
+        except OperationFailure as e:
+            if e.code != INDEX_NOT_FOUND_CODE:
+                raise
+    except Exception as e:
+        logging.warning(f"Índice {new_name} não aplicado (mantendo {old_name}): {e}")
+
 # trigger -> (campo com a data do evento, filtro de status exigido no agendamento)
 APPOINTMENT_RULE_TRIGGERS = {
     "appointment_created": ("created_at", {"status": {"$ne": "cancelled"}}),
@@ -418,9 +453,25 @@ async def _deliver_rule_followup(
     await db.follow_ups.insert_one(doc)
     return sent
 
+def _rule_service_ids(rule: dict) -> List[str]:
+    """Serviços da regra de manutenção: a lista nova, ou o serviço único das regras antigas."""
+    ids = [i for i in (rule.get("service_ids") or []) if i]
+    if not ids and rule.get("service_id"):
+        ids = [rule["service_id"]]
+    return ids
+
+def _rule_professional_id(rule: dict) -> Optional[str]:
+    """Profissional exigido pela regra (só vale para agendamento cancelado)."""
+    if rule.get("trigger") == "appointment_cancelled":
+        return rule.get("professional_id") or None
+    return None
+
 async def _run_appointment_rule(rule: dict, appointment: dict) -> tuple:
     """Retorna (follow-up criado, WhatsApp enviado)."""
     trigger = rule.get("trigger")
+    professional_id = _rule_professional_id(rule)
+    if professional_id and appointment.get("professional_id") != professional_id:
+        return False, False
     status_filter = APPOINTMENT_RULE_TRIGGERS.get(trigger, (None, {"status": {"$ne": "cancelled"}}))[1]
     if not await _claim_rule_for("appointments", appointment.get("id"), rule.get("id"), status_filter):
         return False, False
@@ -515,6 +566,8 @@ async def _process_scheduled_rule(rule: dict, today) -> tuple:
             return 0, 0
         query.update(status_filter)
         query.update(not_done)
+        if _rule_professional_id(rule):
+            query["professional_id"] = _rule_professional_id(rule)
         async for apt in db.appointments.find(query, {"_id": 0}):
             c, s = await _run_appointment_rule(rule, apt)
             created += c
@@ -527,12 +580,12 @@ async def _process_scheduled_rule(rule: dict, today) -> tuple:
             created += c
             sent += s
 
-    elif trigger == "service_maintenance" and rule.get("service_id") and days >= 0:
-        service_id = rule["service_id"]
+    elif trigger == "service_maintenance" and _rule_service_ids(rule) and days >= 0:
+        service_ids = _rule_service_ids(rule)
         query = {
             "appointment_date": (today - timedelta(days=days)).isoformat(),
             "status": {"$ne": "cancelled"},
-            "$or": [{"service_id": service_id}, {"service_ids": service_id}],
+            "$or": [{"service_id": {"$in": service_ids}}, {"service_ids": {"$in": service_ids}}],
             **not_done,
         }
         seen_patients = set()
@@ -749,14 +802,8 @@ async def lifespan(app: FastAPI):
             await db.medical_records.create_index([("created_at", -1)])
             await db.appointments.create_index([("patient_id", 1), ("paid", 1)])
             await db.appointments.create_index("appointment_date")
-            try:
-                await db.appointments.create_index([("appointment_date", 1), ("appointment_time", 1), ("room_id", 1)], unique=True, name="uniq_date_time_room")
-            except Exception:
-                pass
-            try:
-                await db.appointments.create_index([("appointment_date", 1), ("appointment_time", 1), ("professional_id", 1)], unique=True, name="uniq_date_time_prof")
-            except Exception:
-                pass
+            await _ensure_active_slot_index(db.appointments, "uniq_active_date_time_room", "uniq_date_time_room", "room_id")
+            await _ensure_active_slot_index(db.appointments, "uniq_active_date_time_prof", "uniq_date_time_prof", "professional_id")
             await db.professionals.create_index("id")
             await db.professionals.create_index("name")
             await db.professionals.create_index([("created_at", -1)])
@@ -1469,7 +1516,9 @@ class FollowUpRule(BaseModel):
     name: str
     type: str  # comercial, informativo
     trigger: str  # lead_created, appointment_created, appointment_completed, appointment_cancelled, patient_birthday, service_maintenance
-    service_id: Optional[str] = None  # quando trigger = service_maintenance
+    service_id: Optional[str] = None  # legado: primeiro serviço (trigger = service_maintenance)
+    service_ids: Optional[List[str]] = None  # serviços da regra de manutenção (vários)
+    professional_id: Optional[str] = None  # só para appointment_cancelled; vazio = todos os profissionais
     days_after: int
     message_template: str
     message_media_url: Optional[str] = None
@@ -1482,6 +1531,8 @@ class FollowUpRuleCreate(BaseModel):
     type: str
     trigger: str
     service_id: Optional[str] = None
+    service_ids: Optional[List[str]] = None
+    professional_id: Optional[str] = None
     days_after: int
     message_template: str
     message_media_url: Optional[str] = None
@@ -3094,6 +3145,7 @@ async def create_appointment(
             "room_id": payload.get("room_id"),
         }
         if all(duplicate_q_room.values()):
+            duplicate_q_room["status"] = {"$ne": "cancelled"}
             duplicate_exists = await db.appointments.find_one(duplicate_q_room, {"_id": 0}) is not None
         if not duplicate_exists:
             duplicate_q_prof = {
@@ -3102,12 +3154,14 @@ async def create_appointment(
                 "professional_id": payload.get("professional_id"),
             }
             if all(duplicate_q_prof.values()):
+                duplicate_q_prof["status"] = {"$ne": "cancelled"}
                 duplicate_exists = await db.appointments.find_one(duplicate_q_prof, {"_id": 0}) is not None
         if not duplicate_exists and payload.get("service_id"):
             duplicate_q_service = {
                 "appointment_date": payload.get("appointment_date"),
                 "appointment_time": payload.get("appointment_time"),
                 "service_id": payload.get("service_id"),
+                "status": {"$ne": "cancelled"},
             }
             duplicate_exists = await db.appointments.find_one(duplicate_q_service, {"_id": 0}) is not None
         if duplicate_exists:
@@ -3252,6 +3306,8 @@ async def update_appointment(
         raise HTTPException(status_code=503, detail="Database unavailable")
     status_trigger = None
     attendance_only = set(update_data) <= {"attendance"}
+    if "attendance" in update_data:
+        update_data["attendance_auto"] = False  # marcado por uma pessoa, não pelo cancelamento
     try:
         current = await db.appointments.find_one({"id": appointment_id}, {"_id": 0})
         if not current:
@@ -3269,11 +3325,18 @@ async def update_appointment(
             if new_status == "cancelled":
                 update_data["cancelled_at"] = now_iso
                 status_trigger = "appointment_cancelled"
+                if not current.get("attendance") and "attendance" not in update_data:
+                    # Cancelado = não compareceu: aparece na ficha do paciente sem ninguém marcar.
+                    update_data["attendance"] = "no_show"
+                    update_data["attendance_auto"] = True
             elif new_status == "completed":
                 update_data["completed_at"] = now_iso
                 status_trigger = "appointment_completed"
             if old_status == "cancelled":
                 update_data["cancelled_at"] = None
+                if current.get("attendance_auto") and "attendance" not in update_data:
+                    update_data["attendance"] = None  # reativado: desfaz o "faltou" automático
+                    update_data["attendance_auto"] = False
             elif old_status == "completed":
                 update_data["completed_at"] = None
         target_date = update_data.get("appointment_date", current.get("appointment_date"))
@@ -3283,29 +3346,34 @@ async def update_appointment(
         if update_data.get("service_ids") is not None:
             target_service = update_data["service_ids"][0] if update_data["service_ids"] else None
         target_professional = update_data.get("professional_id", current.get("professional_id"))
+        # Quem fica cancelado não ocupa horário: cancelar nunca esbarra em conflito.
+        becomes_cancelled = (update_data.get("status") or current.get("status")) == "cancelled"
         duplicate_q_room = {
             "appointment_date": target_date,
             "appointment_time": target_time,
             "room_id": target_room,
-            "id": {"$ne": appointment_id}
+            "id": {"$ne": appointment_id},
+            "status": {"$ne": "cancelled"},
         }
         duplicate_exists = False
-        if target_date and target_time and target_room:
+        if target_date and target_time and target_room and not becomes_cancelled:
             duplicate_exists = await db.appointments.find_one(duplicate_q_room, {"_id": 0}) is not None
-        if not duplicate_exists and target_professional:
+        if not duplicate_exists and target_professional and not becomes_cancelled:
             duplicate_q_prof = {
                 "appointment_date": target_date,
                 "appointment_time": target_time,
                 "professional_id": target_professional,
-                "id": {"$ne": appointment_id}
+                "id": {"$ne": appointment_id},
+                "status": {"$ne": "cancelled"},
             }
             duplicate_exists = await db.appointments.find_one(duplicate_q_prof, {"_id": 0}) is not None
-        if not duplicate_exists and target_service:
+        if not duplicate_exists and target_service and not becomes_cancelled:
             duplicate_q_service = {
                 "appointment_date": target_date,
                 "appointment_time": target_time,
                 "service_id": target_service,
-                "id": {"$ne": appointment_id}
+                "id": {"$ne": appointment_id},
+                "status": {"$ne": "cancelled"},
             }
             duplicate_exists = await db.appointments.find_one(duplicate_q_service, {"_id": 0}) is not None
         if duplicate_exists:
@@ -3362,7 +3430,8 @@ async def check_appointments_conflicts(
     dup_q_room = {
         "appointment_date": appointment_date,
         "appointment_time": appointment_time,
-        "room_id": room_id
+        "room_id": room_id,
+        "status": {"$ne": "cancelled"},
     }
     if exclude_appointment_id:
         dup_q_room["id"] = {"$ne": exclude_appointment_id}
@@ -3381,7 +3450,8 @@ async def check_appointments_conflicts(
         dup_q_prof = {
             "appointment_date": appointment_date,
             "appointment_time": appointment_time,
-            "professional_id": professional_id
+            "professional_id": professional_id,
+            "status": {"$ne": "cancelled"},
         }
         if exclude_appointment_id:
             dup_q_prof["id"] = {"$ne": exclude_appointment_id}
@@ -3393,7 +3463,7 @@ async def check_appointments_conflicts(
                 "time_end": existing_prof_apt.get("appointment_time_end"),
                 "patient_name": (await db.patients.find_one({"id": existing_prof_apt.get("patient_id")}, {"_id": 0, "name": 1}) or {}).get("name", "")
             })
-    day_q = {"appointment_date": appointment_date}
+    day_q = {"appointment_date": appointment_date, "status": {"$ne": "cancelled"}}
     room_day = await db.appointments.find({"$and": [day_q, {"room_id": room_id}]}, {"_id": 0}).to_list(500)
     prof_day = []
     if professional_id:

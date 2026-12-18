@@ -14,6 +14,7 @@ import { useAuth } from "../contexts/AuthContext";
 import LeadCombobox from "../components/LeadCombobox";
 import PatientCombobox from "../components/PatientCombobox";
 import SearchableSelect from "../components/SearchableSelect";
+import ServiceMultiSelect from "../components/ServiceMultiSelect";
 import { getErrorMessage } from "../utils/apiError";
 
 function getEmptyFollowUpForm() {
@@ -35,12 +36,20 @@ function getEmptyRuleForm() {
     type: "comercial",
     trigger: "lead_created",
     service_id: "",
+    service_ids: [],
+    professional_id: "",
     days_after: 1,
     message_template: "",
     message_media_url: "",
     message_media_type: "",
     active: true
   };
+}
+
+// Serviços da regra: a lista nova, ou o serviço único das regras antigas.
+function ruleServiceIds(rule) {
+  if (Array.isArray(rule?.service_ids) && rule.service_ids.length > 0) return rule.service_ids;
+  return rule?.service_id ? [rule.service_id] : [];
 }
 
 function getTriggerLabel(trigger) {
@@ -253,6 +262,7 @@ export default function FollowUpPage() {
   // Campaign State
   const [showCampaignDialog, setShowCampaignDialog] = useState(false);
   const [services, setServices] = useState([]);
+  const [professionals, setProfessionals] = useState([]);
   const [campaigns, setCampaigns] = useState([]);
   const [activeTab, setActiveTab] = useState("list"); // 'list' or 'history'
   const [campaignFormData, setCampaignFormData] = useState({
@@ -299,8 +309,15 @@ export default function FollowUpPage() {
   useEffect(() => {
     if (showRuleDialog || showCampaignDialog) {
       loadServices();
+      loadProfessionals();
     }
   }, [showRuleDialog, showCampaignDialog]);
+
+  // A lista de regras mostra nomes de serviços e profissionais, então eles carregam junto com a tela.
+  useEffect(() => {
+    loadServices();
+    loadProfessionals();
+  }, []);
 
   const loadCampaigns = async () => {
     try {
@@ -379,6 +396,15 @@ export default function FollowUpPage() {
       setPatients(all);
     } catch (error) {
       console.error("Erro ao carregar pacientes");
+    }
+  };
+
+  const loadProfessionals = async () => {
+    try {
+      const response = await api.get("/professionals");
+      setProfessionals(Array.isArray(response.data) ? response.data : []);
+    } catch (error) {
+      console.error("Erro ao carregar profissionais");
     }
   };
 
@@ -632,16 +658,22 @@ export default function FollowUpPage() {
 
   const handleRuleSubmit = async (e) => {
     e.preventDefault();
-    if (ruleFormData.trigger === "service_maintenance" && !ruleFormData.service_id) {
-      toast.error("Selecione o serviço");
+    if (ruleFormData.trigger === "service_maintenance" && ruleFormData.service_ids.length === 0) {
+      toast.error("Selecione pelo menos um serviço");
       return;
     }
+    const payload = {
+      ...ruleFormData,
+      service_ids: ruleFormData.trigger === "service_maintenance" ? ruleFormData.service_ids : [],
+      service_id: ruleFormData.trigger === "service_maintenance" ? ruleFormData.service_ids[0] : "",
+      professional_id: ruleFormData.trigger === "appointment_cancelled" ? ruleFormData.professional_id : "",
+    };
     try {
       if (editingRuleId) {
-        await api.put(`/follow-up-rules/${editingRuleId}`, ruleFormData);
+        await api.put(`/follow-up-rules/${editingRuleId}`, payload);
         toast.success("Regra atualizada!");
       } else {
-        await api.post("/follow-up-rules", ruleFormData);
+        await api.post("/follow-up-rules", payload);
         toast.success("Regra criada!");
       }
       setShowRuleDialog(false);
@@ -661,6 +693,8 @@ export default function FollowUpPage() {
       type: rule.type ?? "comercial",
       trigger: rule.trigger ?? "lead_created",
       service_id: rule.service_id ?? "",
+      service_ids: ruleServiceIds(rule),
+      professional_id: rule.professional_id ?? "",
       days_after: rule.days_after ?? 1,
       message_template: rule.message_template ?? "",
       message_media_url: rule.message_media_url ?? "",
@@ -769,6 +803,11 @@ export default function FollowUpPage() {
   const getPatientName = (patientId) => {
     const patient = patients.find(p => p.id === patientId);
     return patient ? patient.name : "";
+  };
+
+  const getProfessionalName = (professionalId) => {
+    const p = professionals.find((x) => x.id === professionalId);
+    return p ? p.name : professionalId;
   };
 
   const getServiceName = (serviceId) => {
@@ -1302,8 +1341,11 @@ export default function FollowUpPage() {
                               <span className="font-medium text-slate-700">{getTriggerLabel(rule.trigger)}</span>
                               {" · "}
                               {formatRuleDaysAfter(rule.days_after)}
-                              {rule.trigger === "service_maintenance" && rule.service_id && (
-                                <> · Serviço: {getServiceName(rule.service_id)}</>
+                              {rule.trigger === "service_maintenance" && ruleServiceIds(rule).length > 0 && (
+                                <> · {ruleServiceIds(rule).length > 1 ? "Serviços" : "Serviço"}: {ruleServiceIds(rule).map(getServiceName).join(", ")}</>
+                              )}
+                              {rule.trigger === "appointment_cancelled" && rule.professional_id && (
+                                <> · Profissional: {getProfessionalName(rule.professional_id)}</>
                               )}
                             </p>
                             <p className="mt-0.5 text-[11px] text-slate-400">
@@ -1469,10 +1511,18 @@ export default function FollowUpPage() {
                   <span className="text-gray-500 block text-xs uppercase tracking-wide">Disparar quando</span>
                   <p className="text-gray-900">{getTriggerLabel(viewingRule.trigger)}</p>
                 </div>
-                {viewingRule.trigger === "service_maintenance" && viewingRule.service_id && (
+                {viewingRule.trigger === "service_maintenance" && ruleServiceIds(viewingRule).length > 0 && (
                   <div>
-                    <span className="text-gray-500 block text-xs uppercase tracking-wide">Serviço</span>
-                    <p className="text-gray-900">{getServiceName(viewingRule.service_id)}</p>
+                    <span className="text-gray-500 block text-xs uppercase tracking-wide">
+                      {ruleServiceIds(viewingRule).length > 1 ? "Serviços" : "Serviço"}
+                    </span>
+                    <p className="text-gray-900">{ruleServiceIds(viewingRule).map(getServiceName).join(", ")}</p>
+                  </div>
+                )}
+                {viewingRule.trigger === "appointment_cancelled" && viewingRule.professional_id && (
+                  <div>
+                    <span className="text-gray-500 block text-xs uppercase tracking-wide">Profissional</span>
+                    <p className="text-gray-900">{getProfessionalName(viewingRule.professional_id)}</p>
                   </div>
                 )}
                 <div>
@@ -1569,6 +1619,8 @@ export default function FollowUpPage() {
                         ...ruleFormData,
                         trigger,
                         service_id: trigger === "service_maintenance" ? ruleFormData.service_id : "",
+                        service_ids: trigger === "service_maintenance" ? ruleFormData.service_ids : [],
+                        professional_id: trigger === "appointment_cancelled" ? ruleFormData.professional_id : "",
                         days_after:
                           !TRIGGERS_ALLOWING_DAYS_BEFORE.includes(trigger) && ruleFormData.days_after < 0
                             ? 0
@@ -1588,17 +1640,34 @@ export default function FollowUpPage() {
               {TRIGGER_HELP[ruleFormData.trigger] && (
                 <p className="text-xs text-gray-500 -mt-2">{TRIGGER_HELP[ruleFormData.trigger]}</p>
               )}
+              {ruleFormData.trigger === "appointment_cancelled" && (
+                <div>
+                  <Label>Profissional</Label>
+                  <select
+                    className="input-field"
+                    value={ruleFormData.professional_id}
+                    onChange={(e) => setRuleFormData({...ruleFormData, professional_id: e.target.value})}
+                  >
+                    <option value="">Todos os profissionais</option>
+                    {professionals.map((p) => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-gray-500 mt-1">
+                    A mensagem só é enviada quando o agendamento cancelado for deste profissional.
+                  </p>
+                </div>
+              )}
               {ruleFormData.trigger === "service_maintenance" && (
                 <div>
-                  <Label>Serviço (manutenção) *</Label>
-                  <SearchableSelect
-                    options={services}
-                    value={ruleFormData.service_id}
-                    onChange={(service_id) => setRuleFormData({...ruleFormData, service_id})}
-                    placeholder="Selecione o serviço"
+                  <Label>Serviços (manutenção) *</Label>
+                  <ServiceMultiSelect
+                    services={services}
+                    value={ruleFormData.service_ids}
+                    onChange={(service_ids) => setRuleFormData({...ruleFormData, service_ids})}
                   />
                   <p className="text-xs text-gray-500 mt-1">
-                    Mensagem será enviada aos pacientes que realizaram este serviço há o tempo escolhido em &quot;Aguardar&quot;.
+                    Mensagem será enviada aos pacientes que realizaram qualquer um destes serviços há o tempo escolhido em &quot;Aguardar&quot;.
                   </p>
                 </div>
               )}

@@ -1522,35 +1522,45 @@ export default function PatientDetailDialog({ patient, isOpen, onClose, onUpdate
                     <h3 className="text-lg font-semibold text-gray-900 mb-3">Serviços dos agendamentos</h3>
                     {appointmentsList && appointmentsList.length > 0 ? (
                       <ul className="space-y-2 border rounded-lg p-3 bg-gray-50 max-h-48 overflow-y-auto">
-                        {appointmentsList.map((apt) => (
+                        {appointmentsList.map((apt) => {
+                          // Cancelado conta como não compareceu, inclusive nos agendamentos antigos.
+                          const isCancelled = apt.status === "cancelled";
+                          const attendance = apt.attendance || (isCancelled ? "no_show" : "");
+                          return (
                           <li key={apt.id} className="text-sm flex flex-wrap items-center gap-x-2 gap-y-1">
                             <span className="font-medium text-gray-700">
                               {formatDate(apt.appointment_date)} {apt.appointment_time}
                             </span>
+                            {isCancelled && (
+                              <span className="rounded-full bg-red-100 px-2 py-0.5 text-xs font-semibold text-red-700">
+                                Cancelado · não compareceu
+                              </span>
+                            )}
                             <span className="text-gray-600">
                               {Array.isArray(apt.service_names) && apt.service_names.length > 0
                                 ? apt.service_names.join(", ")
                                 : (services.find((s) => s.id === apt.service_id)?.name || apt.service_id || "—")}
                             </span>
                             <select
-                              value={apt.attendance || ""}
+                              value={attendance}
                               onChange={(e) => handleAttendanceChange(apt, e.target.value)}
                               aria-label="Comparecimento"
                               data-testid={`attendance-select-${apt.id}`}
                               className={`ml-auto h-7 rounded-md border px-2 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-blue-500/20 ${
-                                apt.attendance === "attended"
+                                attendance === "attended"
                                   ? "border-green-300 bg-green-50 text-green-700"
-                                  : apt.attendance === "no_show"
+                                  : attendance === "no_show"
                                     ? "border-red-300 bg-red-50 text-red-700"
                                     : "border-gray-300 bg-white text-gray-500"
                               }`}
                             >
-                              <option value="">Comparecimento: não informado</option>
+                              {!isCancelled && <option value="">Comparecimento: não informado</option>}
                               <option value="attended">Compareceu</option>
                               <option value="no_show">Faltou</option>
                             </select>
                           </li>
-                        ))}
+                          );
+                        })}
                       </ul>
                     ) : (
                       <p className="text-sm text-gray-500">Nenhum agendamento encontrado.</p>
