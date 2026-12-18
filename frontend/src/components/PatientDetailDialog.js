@@ -1523,9 +1523,13 @@ export default function PatientDetailDialog({ patient, isOpen, onClose, onUpdate
                     {appointmentsList && appointmentsList.length > 0 ? (
                       <ul className="space-y-2 border rounded-lg p-3 bg-gray-50 max-h-48 overflow-y-auto">
                         {appointmentsList.map((apt) => {
-                          // Cancelado conta como não compareceu, inclusive nos agendamentos antigos.
+                          // Pelo status: cancelado = não compareceu; concluído ou confirmado = compareceu
+                          // (vale também para agendamentos antigos). Uma marcação feita à mão tem prioridade.
                           const isCancelled = apt.status === "cancelled";
-                          const attendance = apt.attendance || (isCancelled ? "no_show" : "");
+                          const statusAttendance = isCancelled
+                            ? "no_show"
+                            : ["completed", "confirmed"].includes(apt.status) ? "attended" : "";
+                          const attendance = apt.attendance || statusAttendance;
                           return (
                           <li key={apt.id} className="text-sm flex flex-wrap items-center gap-x-2 gap-y-1">
                             <span className="font-medium text-gray-700">
@@ -1554,7 +1558,7 @@ export default function PatientDetailDialog({ patient, isOpen, onClose, onUpdate
                                     : "border-gray-300 bg-white text-gray-500"
                               }`}
                             >
-                              {!isCancelled && <option value="">Comparecimento: não informado</option>}
+                              {!statusAttendance && <option value="">Comparecimento: não informado</option>}
                               <option value="attended">Compareceu</option>
                               <option value="no_show">Faltou</option>
                             </select>

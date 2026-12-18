@@ -1320,6 +1320,7 @@ class Appointment(BaseModel):
     notes: Optional[str] = None
     image_voice_consent: Optional[bool] = None  # Autorização uso de imagem e voz (institucional)
     attendance: Optional[str] = None  # attended (compareceu), no_show (faltou) ou None (não informado)
+    attendance_auto: Optional[bool] = None  # True quando o comparecimento veio do status, não de uma pessoa
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class AppointmentCreate(BaseModel):
@@ -3131,6 +3132,9 @@ async def create_appointment(
     payload = data.model_dump(exclude_none=True)
     if "status" not in payload:
         payload["status"] = "scheduled"
+    if not payload.get("attendance") and _attendance_from_status(payload["status"]):
+        payload["attendance"] = _attendance_from_status(payload["status"])
+        payload["attendance_auto"] = True
     if payload.get("service_ids"):
         payload["service_id"] = payload["service_ids"][0]
     elif not payload.get("service_id") and payload.get("service_ids") is None:
@@ -3290,6 +3294,14 @@ async def get_appointments(
         a["service_names"] = _appointment_service_names(a, services_list)
     return appointments
 
+def _attendance_from_status(status: Optional[str]) -> Optional[str]:
+    """Cancelado = não compareceu; concluído ou confirmado = compareceu; os demais, sem informação."""
+    if status == "cancelled":
+        return "no_show"
+    if status in ("completed", "confirmed"):
+        return "attended"
+    return None
+
 @api_router.put("/appointments/{appointment_id}")
 async def update_appointment(
     appointment_id: str,
@@ -3307,7 +3319,7 @@ async def update_appointment(
     status_trigger = None
     attendance_only = set(update_data) <= {"attendance"}
     if "attendance" in update_data:
-        update_data["attendance_auto"] = False  # marcado por uma pessoa, não pelo cancelamento
+        update_data["attendance_auto"] = False  # marcado por uma pessoa, não pelo status
     try:
         current = await db.appointments.find_one({"id": appointment_id}, {"_id": 0})
         if not current:
@@ -3325,20 +3337,18 @@ async def update_appointment(
             if new_status == "cancelled":
                 update_data["cancelled_at"] = now_iso
                 status_trigger = "appointment_cancelled"
-                if not current.get("attendance") and "attendance" not in update_data:
-                    # Cancelado = não compareceu: aparece na ficha do paciente sem ninguém marcar.
-                    update_data["attendance"] = "no_show"
-                    update_data["attendance_auto"] = True
             elif new_status == "completed":
                 update_data["completed_at"] = now_iso
                 status_trigger = "appointment_completed"
             if old_status == "cancelled":
                 update_data["cancelled_at"] = None
-                if current.get("attendance_auto") and "attendance" not in update_data:
-                    update_data["attendance"] = None  # reativado: desfaz o "faltou" automático
-                    update_data["attendance_auto"] = False
             elif old_status == "completed":
                 update_data["completed_at"] = None
+            # Comparecimento segue o status enquanto ninguém marcar à mão.
+            if "attendance" not in update_data and (not current.get("attendance") or current.get("attendance_auto")):
+                auto = _attendance_from_status(new_status)
+                update_data["attendance"] = auto
+                update_data["attendance_auto"] = bool(auto)
         target_date = update_data.get("appointment_date", current.get("appointment_date"))
         target_time = update_data.get("appointment_time", current.get("appointment_time"))
         target_room = update_data.get("room_id", current.get("room_id"))
