@@ -242,6 +242,8 @@ export default function FollowUpPage() {
 
   const [ruleFormData, setRuleFormData] = useState(() => getEmptyRuleForm());
   const [viewingRule, setViewingRule] = useState(null);
+  const [ruleStats, setRuleStats] = useState({});
+  const [ruleDispatches, setRuleDispatches] = useState(null); // null = carregando
   const [rulesHistoryPage, setRulesHistoryPage] = useState(1);
   const RULES_HISTORY_PER_PAGE = 10;
 
@@ -289,6 +291,22 @@ export default function FollowUpPage() {
       loadRules();
     }
   }, [isAdmin]);
+
+  useEffect(() => {
+    if (!viewingRule) {
+      setRuleDispatches(null);
+      return;
+    }
+    let cancelled = false;
+    setRuleDispatches(null);
+    api
+      .get(`/follow-up-rules/${viewingRule.id}/dispatches`)
+      .then((res) => !cancelled && setRuleDispatches(res.data))
+      .catch(() => !cancelled && setRuleDispatches({ total: 0, items: [], error: true }));
+    return () => {
+      cancelled = true;
+    };
+  }, [viewingRule]);
 
   useEffect(() => {
     if (activeTab === "list" || activeTab === "completed") {
@@ -562,6 +580,7 @@ export default function FollowUpPage() {
     try {
       const response = await api.get("/follow-up-rules");
       setRules(response.data);
+      api.get("/follow-up-rules/stats").then((res) => setRuleStats(res.data || {})).catch(() => {});
     } catch (error) {
       console.error("Erro ao carregar regras:", error);
       toast.error("Erro ao carregar regras de follow-up");
@@ -1351,6 +1370,18 @@ export default function FollowUpPage() {
                             <p className="mt-0.5 text-[11px] text-slate-400">
                               Criada em {rule.created_at ? new Date(rule.created_at).toLocaleString("pt-BR") : "—"}
                             </p>
+                            <button
+                              type="button"
+                              onClick={() => setViewingRule(rule)}
+                              className="mt-1 text-xs font-medium text-sky-700 hover:underline"
+                              title="Ver para quem disparou"
+                            >
+                              {(ruleStats[rule.id]?.total ?? 0) === 0
+                                ? "Nenhum disparo ainda"
+                                : `${ruleStats[rule.id].total} ${ruleStats[rule.id].total === 1 ? "disparo" : "disparos"} · ${ruleStats[rule.id].sent} enviados no WhatsApp${
+                                    ruleStats[rule.id].last_at ? ` · último em ${new Date(ruleStats[rule.id].last_at).toLocaleDateString("pt-BR")}` : ""
+                                  }`}
+                            </button>
                           </div>
                         </div>
                         <div className="flex flex-shrink-0 items-center gap-1 pl-5 sm:pl-0">
@@ -1558,6 +1589,48 @@ export default function FollowUpPage() {
                   <p className="text-gray-900">
                     {viewingRule.created_at ? new Date(viewingRule.created_at).toLocaleString("pt-BR") : "—"}
                   </p>
+                </div>
+                <div>
+                  <span className="text-gray-500 block text-xs uppercase tracking-wide">
+                    Disparos{ruleDispatches ? ` (${ruleDispatches.total})` : ""}
+                  </span>
+                  {ruleDispatches === null ? (
+                    <p className="text-sm text-gray-500">Carregando…</p>
+                  ) : ruleDispatches.error ? (
+                    <p className="text-sm text-red-600">Não foi possível carregar os disparos.</p>
+                  ) : ruleDispatches.items.length === 0 ? (
+                    <p className="text-sm text-gray-500">Esta regra ainda não disparou para ninguém.</p>
+                  ) : (
+                    <>
+                      <ul className="mt-1 max-h-64 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200">
+                        {ruleDispatches.items.map((d) => (
+                          <li key={d.id} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+                            <div className="min-w-0">
+                              <p className="truncate font-medium text-slate-900">
+                                {d.name} <span className="text-xs font-normal text-slate-400">({d.kind})</span>
+                              </p>
+                              <p className="text-xs text-slate-500">
+                                {d.phone || "sem telefone"} · {d.created_at ? new Date(d.created_at).toLocaleString("pt-BR") : "—"}
+                              </p>
+                            </div>
+                            <span className={`flex-shrink-0 text-xs font-medium ${d.sent ? "text-emerald-600" : "text-amber-600"}`}>
+                              {d.sent ? "Enviado" : "Não enviado"}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                      {ruleDispatches.total > ruleDispatches.items.length && (
+                        <p className="mt-1 text-xs text-slate-500">
+                          Mostrando os {ruleDispatches.items.length} mais recentes de {ruleDispatches.total}.
+                        </p>
+                      )}
+                      {ruleDispatches.items.some((d) => !d.exact) && (
+                        <p className="mt-1 text-xs text-slate-500">
+                          Disparos anteriores a esta atualização foram identificados pelo nome da regra (aproximado).
+                        </p>
+                      )}
+                    </>
+                  )}
                 </div>
                 <div className="flex flex-wrap gap-2 pt-2">
                   <Button type="button" variant="outline" onClick={() => setViewingRule(null)}>

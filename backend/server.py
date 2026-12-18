@@ -447,6 +447,7 @@ async def _deliver_rule_followup(
         status="completed" if sent else "pending",
         contact_type="whatsapp",
         contact_reason=rule.get("type") or "informativo",
+        rule_id=rule.get("id"),
     )
     doc = follow_up.model_dump()
     doc["created_at"] = doc["created_at"].isoformat()
@@ -1490,6 +1491,7 @@ class FollowUp(BaseModel):
     status: str = "pending"  # pending, completed, cancelled
     contact_type: Optional[str] = None  # whatsapp, phone, email
     contact_reason: Optional[str] = None  # comercial, informativo
+    rule_id: Optional[str] = None  # regra automática que gerou este follow-up
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class FollowUpCreate(BaseModel):
@@ -6705,6 +6707,68 @@ async def upload_follow_up_rule_media(
         f.write(body)
     url = f"/media/followup_rules/{safe_name}"
     return {"url": url, "media_type": media_type}
+
+def _rule_dispatch_query(rule: dict, rules: List[dict]) -> dict:
+    """Follow-ups gerados pela regra. Os antigos não guardam o código da regra: só o nome na observação,
+    então só são atribuídos quando o nome é único entre as regras."""
+    clauses = [{"rule_id": rule.get("id")}]
+    name = (rule.get("name") or "").strip()
+    if name and sum(1 for r in rules if (r.get("name") or "").strip() == name) == 1:
+        clauses.append({"rule_id": {"$exists": False}, "notes": {"$regex": f"\\(regra: {re.escape(name)}\\)$"}})
+    return {"$or": clauses}
+
+def _require_rules_admin(user: dict) -> None:
+    if not (user.get("role", {}).get("is_admin", False) or user.get("user_type") == "superuser"):
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+@api_router.get("/follow-up-rules/stats")
+async def get_follow_up_rules_stats(current_user: dict = Depends(get_current_user)):
+    """Quantas vezes cada regra disparou e quantos WhatsApp foram enviados."""
+    _require_rules_admin(current_user)
+    rules = await db.follow_up_rules.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(1000)
+    stats = {}
+    for rule in rules:
+        q = _rule_dispatch_query(rule, rules)
+        total = await db.follow_ups.count_documents(q)
+        sent = await db.follow_ups.count_documents({"$and": [q, {"status": "completed"}]}) if total else 0
+        last = await db.follow_ups.find(q, {"_id": 0, "created_at": 1}).sort("created_at", -1).limit(1).to_list(1) if total else []
+        stats[rule["id"]] = {"total": total, "sent": sent, "last_at": last[0].get("created_at") if last else None}
+    return stats
+
+@api_router.get("/follow-up-rules/{rule_id}/dispatches")
+async def get_follow_up_rule_dispatches(rule_id: str, limit: int = 200, current_user: dict = Depends(get_current_user)):
+    """Para quem a regra disparou (mais recentes primeiro)."""
+    _require_rules_admin(current_user)
+    rule = await db.follow_up_rules.find_one({"id": rule_id}, {"_id": 0})
+    if not rule:
+        raise HTTPException(status_code=404, detail="Rule not found")
+    rules = await db.follow_up_rules.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(1000)
+    q = _rule_dispatch_query(rule, rules)
+    limit = max(1, min(limit, 500))
+    total = await db.follow_ups.count_documents(q)
+    rows = await db.follow_ups.find(q, {"_id": 0}).sort("created_at", -1).limit(limit).to_list(limit)
+    await _attach_follow_up_names(rows)
+    pids = [r["patient_id"] for r in rows if r.get("patient_id")]
+    lids = [r["lead_id"] for r in rows if r.get("lead_id")]
+    phones = {}
+    if pids:
+        phones.update({("p", r["id"]): r.get("phone") for r in await db.patients.find({"id": {"$in": pids}}, {"_id": 0, "id": 1, "phone": 1}).to_list(len(pids))})
+    if lids:
+        phones.update({("l", r["id"]): r.get("phone") for r in await db.leads.find({"id": {"$in": lids}}, {"_id": 0, "id": 1, "phone": 1}).to_list(len(lids))})
+    items = []
+    for r in rows:
+        is_lead = bool(r.get("lead_id")) and not r.get("patient_id")
+        items.append({
+            "id": r.get("id"),
+            "created_at": r.get("created_at"),
+            "name": (r.get("lead_name") if is_lead else r.get("patient_name")) or "—",
+            "kind": "lead" if is_lead else "paciente",
+            "phone": phones.get(("l", r.get("lead_id")) if is_lead else ("p", r.get("patient_id"))) or "",
+            "sent": r.get("status") == "completed",
+            "note": r.get("notes") or "",
+            "exact": r.get("rule_id") == rule_id,
+        })
+    return {"total": total, "items": items}
 
 @api_router.put("/follow-up-rules/{rule_id}")
 async def update_follow_up_rule(rule_id: str, data: FollowUpRuleCreate, current_user: dict = Depends(get_current_user)):
