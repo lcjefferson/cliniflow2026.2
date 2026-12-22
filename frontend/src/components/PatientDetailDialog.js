@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from "react";
 import api, { UPLOAD_TIMEOUT_MS } from "../services/api";
 import { getErrorMessage } from "../utils/apiError";
 import OdontogramSelector from "./OdontogramSelector";
+import SearchableSelect from "./SearchableSelect";
 import FaceHarmonizationSelector, { faceRegions } from "./FaceHarmonizationSelector";
 import { 
   FileText, Paperclip, Stethoscope, Activity, 
@@ -2448,33 +2449,23 @@ export default function PatientDetailDialog({ patient, isOpen, onClose, onUpdate
           <div>
             <Label>Tratamentos</Label>
             <div className="flex gap-2 mb-2">
-              <select
-                className="flex-1 input-field"
-                id="service-select"
-                onChange={(e) => {
-                  const serviceName = e.target.value;
-                  if (serviceName) {
-                     const service = services.find(s => s.name === serviceName);
-                     const price = service ? (service.price || 0) : 0;
-                     
-                     setBudgetForm(prev => {
-                        const newTreatments = [...prev.treatments, { name: serviceName, value: price, teeth: [] }];
-                        const newTotal = newTreatments.reduce((sum, t) => sum + Number(t.value || 0), 0);
-                        return {
-                           ...prev,
-                           treatments: newTreatments,
-                           total_value: newTotal
-                        };
-                     });
-                     e.target.value = "";
-                  }
+              <SearchableSelect
+                className="flex-1"
+                placeholder="Buscar e adicionar serviço..."
+                options={services.map((s) => ({ ...s, label: `${s.name} - R$ ${Number(s.price || 0).toFixed(2)}` }))}
+                labelKey="label"
+                value=""
+                onChange={(serviceId) => {
+                  const service = services.find(s => s.id === serviceId);
+                  if (!service) return;
+
+                  setBudgetForm(prev => {
+                    const newTreatments = [...prev.treatments, { name: service.name, value: service.price || 0, teeth: [] }];
+                    const newTotal = newTreatments.reduce((sum, t) => sum + Number(t.value || 0), 0);
+                    return { ...prev, treatments: newTreatments, total_value: newTotal };
+                  });
                 }}
-              >
-                <option value="">Selecione um serviço...</option>
-                {services.map((s) => (
-                  <option key={s.id} value={s.name}>{s.name} - R$ {Number(s.price || 0).toFixed(2)}</option>
-                ))}
-              </select>
+              />
             </div>
             <div className="space-y-4">
                 {budgetForm.treatments.map((t, i) => (

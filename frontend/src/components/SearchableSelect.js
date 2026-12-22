@@ -70,6 +70,12 @@ export default function SearchableSelect({
                 placeholder="Buscar..."
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter") return;
+                  // Sem isso o Enter envia o formulário em volta (ex.: salvaria o orçamento).
+                  e.preventDefault();
+                  if (searchTerm && filteredOptions.length > 0) handleSelect(filteredOptions[0][valueKey]);
+                }}
                 className="pl-9"
                 autoFocus
               />
